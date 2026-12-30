@@ -15,6 +15,8 @@ with zipfile.ZipFile(apk) as z:
     # 跨进程通道关键字
     assert b'xpeng-bridge-status-' in dex, 'status file writer missing'
     assert b'com.logiconsole.xpcarinfo.action.MQTT_CREDENTIAL' in dex, 'companion broadcast missing'
+    assert b'onMqttPayload' in dex, 'MQTT payload (VIN) capture missing — stale build?'
+    assert b'hookMqttMessage' in dex, 'MqttMessage hook missing — stale build?'
     assert b'hookJsonObject' not in dex, 'dead hookJsonObject still present'
     assert init == 'com.zhaoshanhe.xpeng.mqttbridge.HookEntry', f'unexpected xposed_init: {init}'
     print(f'APK verified: classes.dex = {len(dex)} bytes, entry = {init}')

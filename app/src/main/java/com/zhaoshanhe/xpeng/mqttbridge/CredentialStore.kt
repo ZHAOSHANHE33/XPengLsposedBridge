@@ -11,6 +11,7 @@ import android.provider.MediaStore
 import de.robv.android.xposed.XposedBridge
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.Executors
 
 /**
@@ -32,7 +33,13 @@ object CredentialStore {
     private const val PROVIDER_URI = "content://com.zhaoshanhe.xpeng.mqttbridge.provider"
     private const val COMPANION_PKG = "com.logiconsole.xpcarinfo"
     private const val ACTION_CREDENTIAL = "com.logiconsole.xpcarinfo.action.MQTT_CREDENTIAL"
-    private const val MODULE_VERSION = "1.0.7"
+    private const val MODULE_VERSION = "1.0.8"
+    private val VIN_CHARS = Regex("^[A-HJ-NPR-Z0-9]{17}$")
+    private val VIN_JSON = Regex("\"vin\"\\s*:\\s*\"([A-Za-z0-9]{17})[A-Za-z0-9]{0,7}\"")
+    private val VIN_ESCAPED = Regex("\\\\\"vin\\\\\"\\s*:\\s*\\\\\"([A-Za-z0-9]{17})[A-Za-z0-9]{0,7}\\\\\"")
+    private val VIN_XML = Regex("(?i)name=\"[^\"]{0,48}vin[^\"]{0,48}\"[^>]*>([A-Za-z0-9]{17})<")
+    private val VIN_PLAIN = Regex("(?i)\\bvin\\b[^A-Za-z0-9]{1,8}([A-Za-z0-9]{17})")
+    private val VIN_GENERIC = Regex("\\b(L[A-HJ-NPR-Z0-9]{16})\\b")
 
     @Volatile
     private var appContext: Context? = null
@@ -55,6 +62,11 @@ object CredentialStore {
     private var lastPass: String = ""
     private var lastServer: String = BROKER
     private var lastExpire: Long = 0L
+    private var vinSource: String = ""
+
+    @Volatile
+    private var runtimeDebug: Boolean = false
+    private var vinScanStarted: Boolean = false
 
     // —— 诊断状态（写进 Download/xpeng-bridge-status-<proc>.json，模块界面可读）——
     private var okhttpState: String = "pending"
@@ -69,8 +81,17 @@ object CredentialStore {
     private var lastProc: String = "main"
 
     /** 仅当模块界面打开调试日志开关时才写详细日志；默认只写 hook 状态变化。 */
-    fun debugEnabled(): Boolean =
-        appContext?.let { runCatching { BridgePrefs.isDebugLog(it) }.getOrDefault(false) } ?: false
+    fun debugEnabled(): Boolean {
+        if (runtimeDebug) return true
+        return appContext?.let { runCatching { BridgePrefs.isDebugLog(it) }.getOrDefault(false) } ?: false
+    }
+
+    /** 模块界面通过显式广播实时下发的调试开关（ColorOS 下 MediaStore 跨包查询不可靠）。 */
+    fun setRuntimeDebug(enabled: Boolean) {
+        runtimeDebug = enabled
+        XposedBridge.log("$TAG debug log ${if (enabled) "enabled" else "disabled"}")
+        writeStatus()
+    }
 
     private fun dbg(msg: String) {
         if (debugEnabled()) XposedBridge.log("$TAG $msg")
@@ -223,6 +244,138 @@ object CredentialStore {
         }
     }
 
+    /** Paho 收到的下行报文：车端回执/推送里通常带 vin，用于补全凭据里的车辆信息。 */
+    fun onMqttPayload(bytes: ByteArray) {
+        if (bytes.size !in 16..1_500_000) return
+        runCatching {
+            worker.execute {
+                val text = runCatching { String(bytes, Charsets.UTF_8) }.getOrNull() ?: return@execute
+                if (!text.contains("vin", ignoreCase = true)) return@execute
+                val vin = VIN_JSON.find(text)?.groupValues?.getOrNull(1)
+                    ?: VIN_ESCAPED.find(text)?.groupValues?.getOrNull(1)
+                    ?: return@execute
+                noteVin(vin, "mqtt")
+            }
+        }
+    }
+
+    /** 记录 VIN；若凭据已经就绪则立即补发一份带 vin 的凭据给小鹏友。 */
+    private fun noteVin(rawVin: String, source: String) {
+        val vin = rawVin.trim().uppercase()
+        if (vin.length != 17 || !VIN_CHARS.matches(vin)) return
+        val needPublish: Boolean
+        val cid: String
+        val usr: String
+        val pwd: String
+        val srv: String
+        val exp: Long
+        synchronized(lock) {
+            if (vin == lastVin) return
+            lastVin = vin
+            vinSource = source
+            lastEvent = "vin captured via=$source"
+            needPublish = lastClientId.isNotBlank() && lastPass.isNotBlank()
+            cid = lastClientId
+            usr = lastUser
+            pwd = lastPass
+            srv = lastServer
+            exp = lastExpire
+        }
+        XposedBridge.log("$TAG vin captured via=$source")
+        if (needPublish) publish(cid, usr, pwd, srv, exp)
+        writeStatus()
+    }
+
+    /**
+     * 官方 App 的 HTTP 响应若不是通过 `ResponseBody.string()/bytes()` 读取（例如
+     * Retrofit + Gson 走 `charStream()`），VIN 只能从官方 App 自己的本地数据里找。
+     * 桥运行在官方 App 进程内，可以直接读它的私有目录；后台线程限时限量扫描。
+     */
+    private fun maybeScanLocalVin(ctx: Context) {
+        synchronized(lock) {
+            if (vinScanStarted || lastVin.isNotBlank()) return
+            vinScanStarted = true
+        }
+        runCatching { worker.execute { scanLocalVin(ctx) } }
+    }
+
+    private fun scanLocalVin(ctx: Context) {
+        if (lastVin.isNotBlank()) return
+        val roots = listOfNotNull(
+            ctx.dataDir,
+            ctx.filesDir,
+            runCatching { ctx.getExternalFilesDir(null) }.getOrNull(),
+        ).distinct()
+        var files = 0
+        var totalBytes = 0L
+        val maxFiles = 350
+        val maxFileSize = 8L * 1024 * 1024
+        val maxTotal = 40L * 1024 * 1024
+        val skipDirs = setOf("cache", "code_cache", "lib", "oat", "app_webview", "no_backup")
+        val skipExt = setOf("so", "apk", "dex", "png", "jpg", "jpeg", "webp", "mp4", "ttf", "otf", "zip")
+        val stack = ArrayDeque<File>()
+        roots.forEach { stack.add(it) }
+        while (stack.isNotEmpty() && files < maxFiles && totalBytes < maxTotal) {
+            val dir = stack.removeFirst()
+            val children = runCatching { dir.listFiles() }.getOrNull() ?: continue
+            for (f in children) {
+                if (lastVin.isNotBlank()) return
+                if (f.isDirectory) {
+                    if (f.name !in skipDirs) stack.add(f)
+                    continue
+                }
+                if (!f.isFile || !f.canRead()) continue
+                val len = f.length()
+                if (len !in 16..maxFileSize) continue
+                if (f.extension.lowercase() in skipExt) continue
+                files += 1
+                totalBytes += len
+                val text = runCatching { String(f.readBytes(), Charsets.ISO_8859_1) }.getOrNull() ?: continue
+                val vin = findVinInText(text)
+                if (vin != null) {
+                    XposedBridge.log("$TAG vin found in local app data")
+                    noteVin(vin, "local")
+                    return
+                }
+            }
+        }
+    }
+
+    private fun findVinInText(text: String): String? {
+        if (!text.contains("vin", ignoreCase = true)) return null
+        for (re in arrayOf(VIN_JSON, VIN_XML, VIN_PLAIN, VIN_ESCAPED)) {
+            val m = re.find(text) ?: continue
+            val v = m.groupValues.getOrNull(1)?.uppercase() ?: continue
+            if (v.length == 17 && VIN_CHARS.matches(v)) return v
+        }
+        // 兜底：中国 VIN 以 L 开头且带校验位，可过滤掉大多数随机串。
+        return VIN_GENERIC.findAll(text)
+            .take(50)
+            .map { it.groupValues[1] }
+            .firstOrNull { isValidVinChecksum(it) }
+    }
+
+    private fun isValidVinChecksum(vin: String): Boolean {
+        if (vin.length != 17) return false
+        val weights = intArrayOf(8, 7, 6, 5, 4, 3, 2, 10, 0, 9, 8, 7, 6, 5, 4, 3, 2)
+        val trans = mapOf(
+            '0' to 0, '1' to 1, '2' to 2, '3' to 3, '4' to 4, '5' to 5, '6' to 6, '7' to 7,
+            '8' to 8, '9' to 9, 'A' to 1, 'B' to 2, 'C' to 3, 'D' to 4, 'E' to 5, 'F' to 6,
+            'G' to 7, 'H' to 8, 'J' to 1, 'K' to 2, 'L' to 3, 'M' to 4, 'N' to 5, 'P' to 7,
+            'R' to 9, 'S' to 2, 'T' to 3, 'U' to 4, 'V' to 5, 'W' to 6, 'X' to 7, 'Y' to 8,
+            'Z' to 9,
+        )
+        var sum = 0
+        for (i in 0 until 17) {
+            if (i == 8) continue
+            val v = trans[vin[i]] ?: return false
+            sum += v * weights[i]
+        }
+        val rem = sum % 11
+        val expected = if (rem == 10) 'X' else ('0' + rem)
+        return vin[8] == expected
+    }
+
     private fun publish(
         clientId: String,
         user: String,
@@ -274,6 +427,8 @@ object CredentialStore {
             .onFailure {
                 synchronized(lock) { lastError = "download write: ${it.javaClass.simpleName}: ${it.message}" }
             }
+        // 仍未拿到 VIN 时，尝试从官方 App 自己的本地数据里找一次（后台线程，单次）。
+        if (lastVin.isBlank()) maybeScanLocalVin(ctx)
         dbg("credential published uid=$uid len=${json.length}")
         writeStatus()
     }
@@ -356,6 +511,8 @@ object CredentialStore {
                 put("httpMatched", httpMatched)
                 put("lastHttpAt", lastHttpAt)
                 put("lastMatch", lastMatch)
+                put("vin", lastVin)
+                put("vinSource", vinSource)
                 put("publishedAt", publishedAt)
                 put("publishedUid", publishedUid)
                 put("lastError", lastError)

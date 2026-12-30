@@ -2,8 +2,14 @@ package com.zhaoshanhe.xpeng.mqttbridge
 
 import android.app.Activity
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
 
@@ -34,6 +40,38 @@ class HookEntry : IXposedHookLoadPackage {
 
         @Volatile
         private var lifecycleHooked = false
+
+        @Volatile
+        private var debugReceiverRegistered = false
+
+        private const val ACTION_DEBUG_LOG = "com.zhaoshanhe.xpeng.mqttbridge.action.DEBUG_LOG"
+    }
+
+    /**
+     * 监听模块界面发来的调试日志开关广播。官方 App 进程与模块的私有 SharedPreferences
+     * 不互通，且 ColorOS 下 MediaStore 查询是跨包隔离的，所以开关只能用显式广播
+     * 实时送达运行中的官方 App 进程。
+     */
+    private fun registerDebugReceiver(app: Application) {
+        if (debugReceiverRegistered) return
+        synchronized(this) {
+            if (debugReceiverRegistered) return
+            debugReceiverRegistered = true
+        }
+        runCatching {
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (intent?.action != ACTION_DEBUG_LOG) return
+                    CredentialStore.setRuntimeDebug(intent.getBooleanExtra("enabled", false))
+                }
+            }
+            val filter = IntentFilter(ACTION_DEBUG_LOG)
+            if (Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                app.registerReceiver(receiver, filter)
+            }
+        }
     }
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -70,6 +108,7 @@ class HookEntry : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val app = param.args.getOrNull(0) as? Application ?: return
                         CredentialStore.bindContext(app, app.classLoader)
+                        registerDebugReceiver(app)
                         installOnLoader(app.classLoader, "application")
                     }
                 },
@@ -84,7 +123,10 @@ class HookEntry : IXposedHookLoadPackage {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val act = param.thisObject as? Activity ?: return
                         val app = act.application
-                        if (app != null) CredentialStore.bindContext(app, app.classLoader ?: act.classLoader)
+                        if (app != null) {
+                            CredentialStore.bindContext(app, app.classLoader ?: act.classLoader)
+                            registerDebugReceiver(app)
+                        }
                         installOnLoader(app?.classLoader ?: act.classLoader, "activity")
                     }
                 },
@@ -196,6 +238,48 @@ class HookEntry : IXposedHookLoadPackage {
                 }
             },
         )
+        // 观察 Paho 收到的下行报文：官方 App 刷新车况时车端回执/推送里带 vin；
+        // 官方 App 的 HTTP 栈若不用 ResponseBody.string()/bytes()（例如 Retrofit + Gson
+        // 走 charStream），这是拿到 VIN 最可靠的来源。纯旁路复制字节数组，不改报文。
+        hookMqttMessage(cl)
         return true
+    }
+
+    private fun hookMqttMessage(cl: ClassLoader) {
+        runCatching {
+            val msgCls = XposedHelpers.findClassIfExists(
+                "org.eclipse.paho.client.mqttv3.MqttMessage",
+                cl,
+            ) ?: runCatching {
+                Class.forName("org.eclipse.paho.client.mqttv3.MqttMessage", false, cl)
+            }.getOrNull() ?: return
+            val feed = { obj: Any? ->
+                val payload = runCatching {
+                    XposedHelpers.callMethod(obj, "getPayload") as? ByteArray
+                }.getOrNull()
+                if (payload != null && payload.size in 16..1_500_000) {
+                    runCatching { CredentialStore.onMqttPayload(payload) }
+                }
+            }
+            XposedBridge.hookAllConstructors(msgCls, object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    feed(param.thisObject)
+                }
+            })
+            runCatching {
+                XposedHelpers.findAndHookMethod(
+                    msgCls,
+                    "setPayload",
+                    ByteArray::class.java,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam) {
+                            feed(param.thisObject)
+                        }
+                    },
+                )
+            }
+        }.onFailure {
+            CredentialStore.recordError("hookMqttMessage failed: ${it.javaClass.simpleName}: ${it.message}")
+        }
     }
 }

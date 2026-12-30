@@ -64,11 +64,15 @@ jobs:
         with:
           files: ${{ runner.temp }}/out/*.apk
           body: |
-            XPeng MQTT 旁听桥（LSPosed 模块）v1.0.7
+            XPeng MQTT 旁听桥（LSPosed 模块）v1.0.8
 
             - 作用域仅勾选小鹏官方 App `com.xiaopeng.mycarinfo`
             - 针对官方 App 加固壳：等 Application 创建后延迟挂载 OkHttp / Paho Hook，设置页可看每个进程的挂载状态
             - 凭据多通道交付：显式广播给小鹏友、Download 文件（`xpeng-mqtt-owner.json`）
+            - 新增 VIN 捕获：Paho 下行报文 + 官方 App 本地数据扫描 + OkHttp 响应，凭据里带上 VIN 后小鹏友可直接建车
+            - 修复：声明包可见性，界面「打开小鹏友 / 打开官方 App」不再误报找不到
+            - 修复：调试日志开关状态持久化并实时广播到官方 App 进程
+            - 修复：标题/内容避让状态栏，不再错位
             - 不修改官方 App 任何行为，不退出登录，不重配蓝牙钥匙
             - **安装后请在最近任务里划掉官方 App（或强行停止）再重新打开**，旧进程仍在运行旧模块代码
             - 建议在模块界面授予「所有文件访问权限」，用于读取桥运行状态与凭据文件

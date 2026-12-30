@@ -9,6 +9,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Gravity
+import android.view.WindowInsets
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.LinearLayout
@@ -25,6 +26,13 @@ import java.util.Locale
  * 不显示密码等敏感字段，只看是否已捕获及 uid / 有效期 / hook 是否挂上。
  */
 class MainActivity : Activity() {
+
+    companion object {
+        private const val UI_PREFS = "bridge_ui"
+        private const val KEY_DEBUG = "debug_log"
+        private const val ACTION_DEBUG_LOG = "com.zhaoshanhe.xpeng.mqttbridge.action.DEBUG_LOG"
+        private const val OFFICIAL_PKG = "com.xiaopeng.mycarinfo"
+    }
 
     private lateinit var statusView: TextView
     private lateinit var debugCheck: CheckBox
@@ -51,10 +59,8 @@ class MainActivity : Activity() {
         }
         debugCheck = CheckBox(this).apply {
             text = "启用调试日志（默认关闭）"
-            isChecked = BridgePrefs.isDebugLog(this@MainActivity)
-            setOnCheckedChangeListener { _, checked ->
-                BridgePrefs.setDebugLog(this@MainActivity, checked)
-            }
+            isChecked = isDebugChecked()
+            setOnCheckedChangeListener { _, checked -> applyDebugLog(checked) }
         }
         val openCompanion = Button(this).apply {
             text = "打开小鹏友（旁听版）"
@@ -79,14 +85,42 @@ class MainActivity : Activity() {
         root.addView(openOfficial)
         root.addView(grantFiles)
         root.addView(refresh)
-        setContentView(ScrollView(this).apply { addView(root) })
+        val scroll = ScrollView(this).apply {
+            // targetSdk 36 强制 edge-to-edge：不处理 insets 标题会顶到状态栏下面。
+            setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                insets
+            }
+            addView(root)
+        }
+        setContentView(scroll)
         refreshStatus()
     }
 
     override fun onResume() {
         super.onResume()
-        debugCheck.isChecked = BridgePrefs.isDebugLog(this)
+        // onResume 里回填勾选状态时不能触发监听器，否则会把已保存的开关又写回去。
+        debugCheck.setOnCheckedChangeListener(null)
+        debugCheck.isChecked = isDebugChecked()
+        debugCheck.setOnCheckedChangeListener { _, checked -> applyDebugLog(checked) }
         refreshStatus()
+    }
+
+    private fun isDebugChecked(): Boolean =
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).getBoolean(KEY_DEBUG, false)
+
+    private fun applyDebugLog(checked: Boolean) {
+        getSharedPreferences(UI_PREFS, MODE_PRIVATE).edit().putBoolean(KEY_DEBUG, checked).apply()
+        // 兼容旧版 MediaStore 开关文件；真正实时生效走显式广播到官方 App 进程。
+        runCatching { BridgePrefs.setDebugLog(this, checked) }
+        runCatching {
+            sendBroadcast(
+                Intent(ACTION_DEBUG_LOG).setPackage(OFFICIAL_PKG).putExtra("enabled", checked),
+            )
+        }
     }
 
     private fun downloadDir(): File =
@@ -119,7 +153,9 @@ class MainActivity : Activity() {
                 val expireText = if (expire > 0) {
                     SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date(expire))
                 } else "由官方 App 会话决定"
+                val vin = o.optString("vin", "")
                 sb.append("【凭据】已捕获 ✅\nuid：").append(uid)
+                    .append("\nVIN：").append(vin.ifBlank { "未捕获（需官方 App 刷新一次车况）" })
                     .append("\n有效期上限：").append(expireText).append("\n\n")
             }.onFailure {
                 sb.append("【凭据】文件存在但解析异常 ⚠️\n\n")
@@ -148,6 +184,10 @@ class MainActivity : Activity() {
                 if (!okP && paho != "pending") sb.append("\n    paho: ").append(paho.take(100))
                 val pm = s.optString("lastMatch", "")
                 if (pm.isNotBlank()) sb.append("\n    最近命中：").append(pm)
+                val httpHits = s.optInt("httpMatched", 0)
+                if (httpHits > 0) sb.append("\n    HTTP 命中次数：").append(httpHits)
+                val svin = s.optString("vin", "")
+                if (svin.isNotBlank()) sb.append("\n    VIN：").append(svin)
                 val pub = s.optLong("publishedAt", 0L)
                 if (pub > 0) {
                     sb.append("\n    已发布凭据：")
