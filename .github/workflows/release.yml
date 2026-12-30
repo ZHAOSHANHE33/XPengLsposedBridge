@@ -1,0 +1,67 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Install Android SDK components
+        run: |
+          SDKMGR=$(ls -d "$ANDROID_SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | head -1)
+          yes | "$SDKMGR" --licenses > /dev/null
+          "$SDKMGR" --install "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Restore fixed signing keystore
+        env:
+          KEYSTORE_B64: MIIKpgIBAzCCClwGCSqGSIb3DQEHAaCCCk0EggpJMIIKRTCCBIoGCSqGSIb3DQEHBqCCBHswggR3AgEAMIIEcAYJKoZIhvcNAQcBMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBCgzOvAe4Pf9gnf0P0SUeA2AgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQseOMOWU2aNpYytdhEHTv0oCCBADQI7E2Bzp5JAnk0XeccRsgMYZjsOMVg75bFxfNe3Sdwk3hT1qy+Fk7NjiTuBYDe/xfV23c9KA5K5QTJ6uylDrRx/omHo2JQfp1bGTPm5wXxOTZlyNnHhpsPpLfhrQUS9/Qsa62FYtyNhgPJStpo45BN8I0iN1Lj7NvqS8dFyl298Ephp/Lc3djh1+z7wrPFZVoL3vc91EDG7MRKxwCesKdEsa4RN5UVLfphOKmGggIBne4Fm0L0893zcPPHfGXgFc37JcjUYvy8Xw4dUIgtJ5+UHOy3NFKrL0m6W2qMgyGXNG4tozG4x/ZGybZoHT2tycrQHoPeL2vCiB0pPWWgcZfovRJyDylB+V+NcfXScNtdHTunmlO7h0BSHVYKbytXoP0ixHRh8QxjKSiJAgMMk+Q9mTXyH0tXlTI2wpO6Q536Tfw6dVji1dbW6VEzP8/BMEMySAI2KNDeFbhi3KTcPOXRGaoKeglioTizY2Oba+OQRIrre4sCE8kQR6aTqM7F4yNpcN5IebaayNff7zV9okshOvTQLgnIWaSSEZPdqIuZWAOErml5JW3BopAMCvrweBWcXQYfR/Ts7hi7MSIWxc7oJFxdqdpzkzRnd6spxciW5flf6bHApU/PlQpGrb5EIFMwjN93sAKuEuvrbMhBCocGIqHX3oQMvhFK+VX22f4F+nTh2XTqml1HChC9cWK5UxwS/QKe022+YLLWir61IoFSUy3+M/8MAA2N/F40FmeDWEPLw5HxJkWaLo54jW0ckBMn6RlWTiApZwF+d5y5mVBU02kzcD+CtRsT7t0fEWGDgfBmdaoe8SQ2unvWpY+BNClA4lxAzAM+3T+ZkWOHjH6uzH74Xidv4YPhQnQ+zBhI40gET9XJ+plQYD8z/Q7RTcXCbZyodODzIPhG37Z8JN+xLH/w4/wKuaI8cxTfdo8OyimYJyPurCXG2k3NzBMTPISHVYt6+7Hm2FBDFurXFCTBJ6UA64JcHHV8wK9JPmmBwM3mVNL3L5zvNU2SeUgfMs2Tia1dS3j2eSCoMi6uUScnQe5n+cKf+NmyDrjL1rJob9JhnEWRy1bpZ21aIm5pxt3jWbDaVQwlMiV4DHqehytzwkWwb4GnDKy1NxzwA0LLWArl1LUphBStQ28KUxrCiTccgNIsa9td4CGKsPsVP7J5o7rYUlO7+zqOAvsOh5VUj3vDOStEFbqIqN/T7lI089opxtV0OGLYoAD7wc1s30mz/qlcLHTwq8JFApnKNxWIxt27SG4XVApaNHyi8RvZdCq16qoO1+QTWThF75NGrFBXVgq67SqfpmR/g53rmR3D/HxIL+TVUOb4sMKEpkzTyR1JJRU4K86hwCks+ylgTeJMIIFswYJKoZIhvcNAQcBoIIFpASCBaAwggWcMIIFmAYLKoZIhvcNAQwKAQKgggU5MIIFNTBfBgkqhkiG9w0BBQ0wUjAxBgkqhkiG9w0BBQwwJAQQlmV5xd4eJvk7nYpNAWlU6QICCAAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEKifq5X3pQG2QL54zPhchEsEggTQk2H+t74dKbierXX5/3FwiSgCnn+r29QHPAsF1KnMlyKR3w1V1HAf14JSzlRf43w7PsJZ+6HK5Dg5LFrEGsq4iCeHN/tYamttjegzFOCstE2x5CX9qUIuja/c8K+SbknSlUTm9GyPBdI+9U2hXvvTLJKSdG9cCkk8bzKGGYVjZruJMUhSz1JdGP3/CRXpYzQOZB+Kw8KqFHpQUr5emfGaa/8K/GecOO8MxWjUofpdJVoIXdAdKHm26IfVk8I5hAWlhPLzYCo07qqPF7bahKxP86mbh8pbS1FgAY6vJrm/M00mmGNia25jT8ONqcxM1Zr1QFVK8jm5UGXqBbOrP1LD+1KxKKyKjZBDOwGa+YuhNq8vEDwuJdWcBCD1a9FUaV4oDjArq6yzUro+Z91m34D3ewtngWR/sSJhhVhMG+ukKBQ/7MayNygzy/wmoG9T0ufJYxabIvjDR1ty2EiKkbseCvmGN4dRZm+1o9loOgv7gLNUT7+qLp+M/yraG+Ty4mbW74fh0U6slPXhICjjh0qNh0MVmMEjMXs5jpbzlxVXqvCwhU3hLWZIpu607ltz8KUedilJ04ujChERXGTPqYzcGz6QP3to+i8tPP1V9e21nUJ/Wv5xJMYSb5LwMuCWBQ+yU80hk5q0eDr0m+6BdQ++HZpn8D4gH0v8pR8gObeKCgWE8JiY9l7+jFnXfYbYWXMaM+bSR2OuvlUgr4YdalX+Obo0INMT2inSs+GrMPh+YMi1+Z0cOBo6HUlV0mOQwLC6VuNuS5LQH9b0L4we/9SJbFNhxc5YHycLcQYGyDr2uGCPUzuRrKsThSHSkYsDk0jf2Jl5kGRsJlulLa1f5JAoxZ5X9XxoWevjNszV2NUddaZtcIqM8Ul+YLueOKkz/TSQdZ/InbdsUnD6cCWSLEfW/bRzwvBrQNaSJV6s33c/xmriGZBpl9xM+A/n3RC9OBAhoi7bodiJ8eR3+zU8nvBE06kzsjztXSO8L3LedsTt8xFb2/YfpGoKjUFeEZiveaKNN47xdy6C2tnjZOWMl411vx3PiuJV/Ypi0dwfPg+tcmL2ESuuTxEJ5UxMYWtEVtXagLBWOSc30YVlt0HeAS24FC4UKZFAeuma0TPpKXZug2qZF3gFhGvJIw+zjea0Y8ue3pg6N9dj37QoCnBi23F+csFbJ+9g998TlLZhdf6we/OrbARm4kEStZHi0mChZaXF1a7+eRn0R1yspFTD1266kif/XSiC0KM1X0KUPIOGAT9znQQ4MW7GuSdNKFax9kgJsi7RgKfMjSFgkfh7JMLjbncTSmcuU8rCCpeEuj9y508xto2su5sLPsNONw8viKC1E4KYjb6LQJ7zkh2vYaQebgG+0x0T4oO2aM6CmqN5b0pnUexQUju+MLFp2jVMPzqXOXFs89qVPaFYnuUMhOsow7MK6O4Ju1Wwsx4RGfUWNScJl/nyzlhLYY4gXNMWrPf1m/P3+rDU02Y9d8mJvxIYoYEwrg181xq/Osy98/N5x//TSC45+kNe6T1ABsP8RPaMNEewjWGWjICC3E+TR0V3SKKaUaFyfkfzid9qJBh4DyvSlXBOtj+Spo8kOIs/A7k7jFPEJzjbnsIJ/abhmSuBLWT47nzcmLqt+JzTLLoYa68xTDAjBgkqhkiG9w0BCRUxFgQUSYUrm9sgWqAfK5Jog/yWUdWb2UIwJQYJKoZIhvcNAQkUMRgeFgB4AHAAZQBuAGcAYgByAGkAZABnAGUwQTAxMA0GCWCGSAFlAwQCAQUABCD6srS8LyU9UMD0jin4MR6FbFrNGtDuADHjJKuYMGhr7wQIeT+DlJKHPpUCAggA
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/bridge.keystore"
+
+      - name: Build release APK
+        run: |
+          gradle assembleRelease --no-daemon \
+            -PxpStoreFile="$RUNNER_TEMP/bridge.keystore" \
+            -PxpStorePassword=xpengbridge2026 \
+            -PxpKeyAlias=xpengbridge \
+            -PxpKeyPassword=xpengbridge2026
+
+      - name: Collect APK
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          cp app/build/outputs/apk/release/app-release.apk \
+            "$RUNNER_TEMP/out/xpeng-mqtt-bridge.apk"
+          ls -lh "$RUNNER_TEMP/out"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: ${{ runner.temp }}/out/*.apk
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ runner.temp }}/out/*.apk
+          body: |
+            XPeng MQTT 旁听桥（LSPosed 模块）
+
+            - 作用域仅勾选小鹏官方 App `com.xiaopeng.mycarinfo`
+            - 纯旁路读取官方 App 签发的 MQTT 凭据，经 ContentProvider 提供给小鹏友旁听模式
+            - 不修改官方 App 任何行为，不退出登录，不重配蓝牙钥匙
