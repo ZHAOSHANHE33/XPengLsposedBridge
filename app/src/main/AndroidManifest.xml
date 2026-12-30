@@ -20,6 +20,16 @@
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />
 
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:label="小鹏 MQTT 旁听桥">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <provider
             android:name=".MqttBridgeProvider"
             android:authorities="${applicationId}.provider"

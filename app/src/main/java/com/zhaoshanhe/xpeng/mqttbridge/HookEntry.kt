@@ -33,7 +33,9 @@ class HookEntry : IXposedHookLoadPackage {
             .onFailure { de.robv.android.xposed.XposedBridge.log("$TAG hookPaho failed: $it") }
         runCatching { hookJsonObject() }
             .onFailure { de.robv.android.xposed.XposedBridge.log("$TAG hookJsonObject failed: $it") }
-        de.robv.android.xposed.XposedBridge.log("$TAG installed for $TARGET")
+        if (CredentialStore.debugEnabled()) {
+            de.robv.android.xposed.XposedBridge.log("$TAG installed for $TARGET")
+        }
     }
 
     private fun bindContext(cl: ClassLoader) {
@@ -50,7 +52,9 @@ class HookEntry : IXposedHookLoadPackage {
                 CredentialStore.onHttpBody(text)
             }
         })
-        de.robv.android.xposed.XposedBridge.log("$TAG hooked okhttp3.ResponseBody.string")
+        if (CredentialStore.debugEnabled()) {
+            de.robv.android.xposed.XposedBridge.log("$TAG hooked okhttp3.ResponseBody.string")
+        }
     }
 
     /** 兜底：官方 App 解析 JSON 必经过 JSONObject(String)，不依赖 HTTP 库是否混淆。 */
@@ -65,7 +69,9 @@ class HookEntry : IXposedHookLoadPackage {
                 }
             },
         )
-        de.robv.android.xposed.XposedBridge.log("$TAG hooked JSONObject(String)")
+        if (CredentialStore.debugEnabled()) {
+            de.robv.android.xposed.XposedBridge.log("$TAG hooked JSONObject(String)")
+        }
     }
 
     private fun hookPaho(cl: ClassLoader) {
@@ -88,6 +94,8 @@ class HookEntry : IXposedHookLoadPackage {
                 }
             },
         )
-        de.robv.android.xposed.XposedBridge.log("$TAG hooked Paho MqttConnectOptions")
+        if (CredentialStore.debugEnabled()) {
+            de.robv.android.xposed.XposedBridge.log("$TAG hooked Paho MqttConnectOptions")
+        }
     }
 }

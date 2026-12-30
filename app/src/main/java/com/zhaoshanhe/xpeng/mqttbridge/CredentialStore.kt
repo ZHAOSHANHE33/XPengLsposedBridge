@@ -2,6 +2,7 @@ package com.zhaoshanhe.xpeng.mqttbridge
 
 import android.content.ContentValues
 import android.content.Context
+import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
 import de.robv.android.xposed.XposedBridge
@@ -25,6 +26,13 @@ object CredentialStore {
     private var lastVin: String = ""
     private var userName: String = ""
     private var password: String = ""
+
+    /** 仅当模块界面打开调试日志开关时才写 LSPosed 日志；默认静默。 */
+    fun debugEnabled(): Boolean = appContext?.let { BridgePrefs.isDebugLog(it) } ?: false
+
+    private fun dbg(msg: String) {
+        if (debugEnabled()) XposedBridge.log("$TAG $msg")
+    }
 
     fun bindContext(context: Context, cl: ClassLoader? = null) {
         appContext = context.applicationContext
@@ -51,11 +59,11 @@ object CredentialStore {
             runCatching { extractFirstVin(body) }.getOrNull()?.takeIf { it.isNotBlank() }?.let { lastVin = it }
         }
         if (!body.contains("xmart:app:") || !body.contains("serverSsl")) return
-        XposedBridge.log("$TAG http body matched mqtt account, len=${body.length}")
+        dbg("http body matched mqtt account, len=${body.length}")
         runCatching {
             val obj = findMqttAccount(JSONObject(body)) ?: return
             onJsonObject(obj)
-        }.onFailure { XposedBridge.log("$TAG http parse failed: ${it.javaClass.simpleName}: ${it.message}") }
+        }.onFailure { dbg("http parse failed: ${it.javaClass.simpleName}: ${it.message}") }
     }
 
     /** JSONObject 构造兜底：即使 HTTP 栈被加固混淆，也能在解析处截到凭据。 */
@@ -106,15 +114,15 @@ object CredentialStore {
         if (json == lastPublished) return
         lastPublished = json
         val ctx = ensureContext() ?: run {
-            XposedBridge.log("$TAG publish skipped: no host context")
+            dbg("publish skipped: no host context")
             return
         }
         // 直接写公共 Download（MediaStore），不依赖跨 App 启动本模块 Provider：
         // ColorOS 的 OplusAppStartupManager 会拦截第三方经 ContentProvider 拉起模块进程。
         runCatching {
             writeDownload(ctx, json)
-            XposedBridge.log("$TAG credential published to Download/mqtt-owner.json")
-        }.onFailure { XposedBridge.log("$TAG publish failed: ${it.javaClass.simpleName}: ${it.message}") }
+            dbg("credential published to Download/mqtt-owner.json")
+        }.onFailure { dbg("publish failed: ${it.javaClass.simpleName}: ${it.message}") }
     }
 
     private fun findMqttAccount(obj: JSONObject): JSONObject? {
