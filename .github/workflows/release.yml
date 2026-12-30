@@ -64,7 +64,7 @@ jobs:
         with:
           files: ${{ runner.temp }}/out/*.apk
           body: |
-            XPeng MQTT 旁听桥（LSPosed 模块）v1.0.5
+            XPeng MQTT 旁听桥（LSPosed 模块）v1.0.6
 
             - 作用域仅勾选小鹏官方 App `com.xiaopeng.mycarinfo`
             - 针对官方 App 加固壳：等 Application 创建后延迟挂载 OkHttp / Paho Hook，设置页可看每个进程的挂载状态

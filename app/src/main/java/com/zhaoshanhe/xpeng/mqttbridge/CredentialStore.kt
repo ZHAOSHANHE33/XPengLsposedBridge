@@ -32,7 +32,7 @@ object CredentialStore {
     private const val PROVIDER_URI = "content://com.zhaoshanhe.xpeng.mqttbridge.provider"
     private const val COMPANION_PKG = "com.logiconsole.xpcarinfo"
     private const val ACTION_CREDENTIAL = "com.logiconsole.xpcarinfo.action.MQTT_CREDENTIAL"
-    private const val MODULE_VERSION = "1.0.5"
+    private const val MODULE_VERSION = "1.0.6"
 
     @Volatile
     private var appContext: Context? = null
@@ -303,12 +303,41 @@ object CredentialStore {
     private fun extractFirstVin(root: JSONObject): String {
         val vehicles = root.optJSONArray("vehicles")
             ?: root.optJSONObject("data")?.optJSONArray("vehicles")
-            ?: return ""
-        for (i in 0 until vehicles.length()) {
-            val vin = vehicles.optJSONObject(i)?.optString("vin") ?: continue
-            if (vin.length >= 17) return vin
+        if (vehicles != null) {
+            for (i in 0 until vehicles.length()) {
+                val vin = vehicles.optJSONObject(i)?.optString("vin") ?: continue
+                if (vin.length >= 17) return vin
+            }
         }
-        return ""
+        // 不同版本接口层级可能不同：递归兜底找任意 vin 字段（限深度与数组长度，避免大响应耗时）。
+        return findVinDeep(root, 0).orEmpty()
+    }
+
+    private fun findVinDeep(value: Any?, depth: Int): String? {
+        if (depth > 6) return null
+        when (value) {
+            is JSONObject -> {
+                val keys = value.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k.equals("vin", ignoreCase = true)) {
+                        val v = value.optString(k)
+                        if (v.length in 17..24) return v
+                    }
+                }
+                val walk = value.keys()
+                while (walk.hasNext()) {
+                    findVinDeep(value.opt(walk.next()), depth + 1)?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                val limit = minOf(value.length(), 20)
+                for (i in 0 until limit) {
+                    findVinDeep(value.opt(i), depth + 1)?.let { return it }
+                }
+            }
+        }
+        return null
     }
 
     private fun currentProcessSuffix(): String = runCatching {
