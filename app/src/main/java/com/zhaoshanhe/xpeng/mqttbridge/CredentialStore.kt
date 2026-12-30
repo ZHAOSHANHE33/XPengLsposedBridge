@@ -2,8 +2,6 @@ package com.zhaoshanhe.xpeng.mqttbridge
 
 import android.content.ContentValues
 import android.content.Context
-import android.net.Uri
-import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import de.robv.android.xposed.XposedBridge
@@ -53,18 +51,28 @@ object CredentialStore {
             runCatching { extractFirstVin(body) }.getOrNull()?.takeIf { it.isNotBlank() }?.let { lastVin = it }
         }
         if (!body.contains("xmart:app:") || !body.contains("serverSsl")) return
+        XposedBridge.log("$TAG http body matched mqtt account, len=${body.length}")
         runCatching {
             val obj = findMqttAccount(JSONObject(body)) ?: return
-            val clientId = obj.optString("clientId")
-            val user = obj.optString("username").ifBlank { clientId }
-            val pass = obj.optString("password")
-            if (!clientId.startsWith("xmart:app:") || pass.isBlank()) return
-            userName = user
-            password = pass
-            val server = obj.optString("serverSsl").ifBlank { BROKER }
-            val expire = obj.optLong("expireTime", 0L)
-            publish(clientId, user, pass, server, expire)
-        }.onFailure { XposedBridge.log("$TAG http parse failed: ${it.javaClass.simpleName}") }
+            onJsonObject(obj)
+        }.onFailure { XposedBridge.log("$TAG http parse failed: ${it.javaClass.simpleName}: ${it.message}") }
+    }
+
+    /** JSONObject 构造兜底：即使 HTTP 栈被加固混淆，也能在解析处截到凭据。 */
+    fun onJsonObject(obj: JSONObject) {
+        if (obj.has("vehicles")) {
+            runCatching { extractFirstVin(obj) }.getOrNull()?.takeIf { it.isNotBlank() }?.let { lastVin = it }
+        }
+        val account = findMqttAccount(obj) ?: return
+        val clientId = account.optString("clientId")
+        val user = account.optString("username").ifBlank { clientId }
+        val pass = account.optString("password")
+        if (!clientId.startsWith("xmart:app:") || pass.isBlank()) return
+        userName = user
+        password = pass
+        val server = account.optString("serverSsl").ifBlank { BROKER }
+        val expire = account.optLong("expireTime", 0L)
+        publish(clientId, user, pass, server, expire)
     }
 
     /** Paho 连接参数兜底：clientId 即 username，格式为 xmart:app:<uid>:<deviceId>。 */
@@ -97,15 +105,16 @@ object CredentialStore {
         }.toString()
         if (json == lastPublished) return
         lastPublished = json
-        val ctx = ensureContext() ?: return
+        val ctx = ensureContext() ?: run {
+            XposedBridge.log("$TAG publish skipped: no host context")
+            return
+        }
+        // 直接写公共 Download（MediaStore），不依赖跨 App 启动本模块 Provider：
+        // ColorOS 的 OplusAppStartupManager 会拦截第三方经 ContentProvider 拉起模块进程。
         runCatching {
-            val uri = Uri.parse("content://${MqttBridgeProvider.AUTHORITY}")
-            ctx.contentResolver.call(uri, MqttBridgeProvider.METHOD_PUBLISH, null, Bundle().apply {
-                putString(MqttBridgeProvider.EXTRA_JSON, json)
-            })
-        }.onFailure { XposedBridge.log("$TAG publish via provider failed: ${it.javaClass.simpleName}") }
-        // 同时写一份到公共 Download 供人工/Termux 排查（失败不影响主链路）。
-        runCatching { writeDownload(ctx, json) }
+            writeDownload(ctx, json)
+            XposedBridge.log("$TAG credential published to Download/mqtt-owner.json")
+        }.onFailure { XposedBridge.log("$TAG publish failed: ${it.javaClass.simpleName}: ${it.message}") }
     }
 
     private fun findMqttAccount(obj: JSONObject): JSONObject? {
@@ -119,8 +128,9 @@ object CredentialStore {
         return null
     }
 
-    private fun extractFirstVin(body: String): String {
-        val root = JSONObject(body)
+    private fun extractFirstVin(body: String): String = extractFirstVin(JSONObject(body))
+
+    private fun extractFirstVin(root: JSONObject): String {
         val vehicles = root.optJSONArray("vehicles")
             ?: root.optJSONObject("data")?.optJSONArray("vehicles")
             ?: return ""

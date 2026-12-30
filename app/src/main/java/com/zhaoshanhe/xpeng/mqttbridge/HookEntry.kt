@@ -31,6 +31,8 @@ class HookEntry : IXposedHookLoadPackage {
             .onFailure { de.robv.android.xposed.XposedBridge.log("$TAG hookOkHttp failed: $it") }
         runCatching { hookPaho(cl) }
             .onFailure { de.robv.android.xposed.XposedBridge.log("$TAG hookPaho failed: $it") }
+        runCatching { hookJsonObject() }
+            .onFailure { de.robv.android.xposed.XposedBridge.log("$TAG hookJsonObject failed: $it") }
         de.robv.android.xposed.XposedBridge.log("$TAG installed for $TARGET")
     }
 
@@ -48,6 +50,22 @@ class HookEntry : IXposedHookLoadPackage {
                 CredentialStore.onHttpBody(text)
             }
         })
+        de.robv.android.xposed.XposedBridge.log("$TAG hooked okhttp3.ResponseBody.string")
+    }
+
+    /** 兜底：官方 App 解析 JSON 必经过 JSONObject(String)，不依赖 HTTP 库是否混淆。 */
+    private fun hookJsonObject() {
+        XposedHelpers.findAndHookMethod(
+            org.json.JSONObject::class.java, "<init>", String::class.java,
+            object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val obj = param.thisObject as? org.json.JSONObject ?: return
+                    if (!obj.has("clientId") && !obj.has("vehicles")) return
+                    CredentialStore.onJsonObject(obj)
+                }
+            },
+        )
+        de.robv.android.xposed.XposedBridge.log("$TAG hooked JSONObject(String)")
     }
 
     private fun hookPaho(cl: ClassLoader) {
@@ -70,5 +88,6 @@ class HookEntry : IXposedHookLoadPackage {
                 }
             },
         )
+        de.robv.android.xposed.XposedBridge.log("$TAG hooked Paho MqttConnectOptions")
     }
 }
