@@ -32,7 +32,7 @@ object CredentialStore {
     private const val PROVIDER_URI = "content://com.zhaoshanhe.xpeng.mqttbridge.provider"
     private const val COMPANION_PKG = "com.logiconsole.xpcarinfo"
     private const val ACTION_CREDENTIAL = "com.logiconsole.xpcarinfo.action.MQTT_CREDENTIAL"
-    private const val MODULE_VERSION = "1.0.6"
+    private const val MODULE_VERSION = "1.0.7"
 
     @Volatile
     private var appContext: Context? = null
@@ -260,21 +260,16 @@ object CredentialStore {
             publishedUid = uid
             lastEvent = "credential published uid=$uid via=${lastMatch.ifBlank { "?" }}"
         }
-        // 1) 模块 ContentProvider：模块进程存活时写入其私有目录，最干净
-        runCatching {
-            val extras = Bundle().apply { putString("json", json) }
-            ctx.contentResolver.call(Uri.parse(PROVIDER_URI), "publish", null, extras)
-        }.onFailure {
-            synchronized(lock) { lastError = "provider publish: ${it.javaClass.simpleName}: ${it.message}" }
-        }
-        // 2) 显式广播给小鹏友：运行中的小鹏友立即缓存，绕开 ColorOS 关联启动拦截
+        // 1) 显式广播给小鹏友：运行中的小鹏友立即缓存，绕开 ColorOS 关联启动拦截。
+        // 注意：不能从官方 App 进程调本模块 ContentProvider——Android 11+ 包可见性下
+        // 官方 App 解析不到本模块 authority（会报 Unknown authority），广播不依赖它。
         runCatching {
             val intent = Intent(ACTION_CREDENTIAL).setPackage(COMPANION_PKG).putExtra("json", json)
             ctx.sendBroadcast(intent)
         }.onFailure {
             synchronized(lock) { lastError = "broadcast: ${it.javaClass.simpleName}: ${it.message}" }
         }
-        // 3) 公共 Download：备查；有所有文件访问权限时可直读兜底
+        // 2) 公共 Download：备查；有所有文件访问权限时可直读兜底
         runCatching { writeDownload(ctx, "xpeng-mqtt-owner.json", json) }
             .onFailure {
                 synchronized(lock) { lastError = "download write: ${it.javaClass.simpleName}: ${it.message}" }
