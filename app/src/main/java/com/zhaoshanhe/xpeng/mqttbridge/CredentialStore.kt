@@ -50,7 +50,7 @@ object CredentialStore {
         if (body.length > 500_000) return
         // 顺手记下车辆列表里的 VIN，供旁听模式跳过 myVehicles 请求。
         if (body.contains("\"vehicles\"") && body.contains("\"vin\"")) {
-            runCatching { extractFirstVin(body) }?.takeIf { it.isNotBlank() }?.let { lastVin = it }
+            runCatching { extractFirstVin(body) }.getOrNull()?.takeIf { it.isNotBlank() }?.let { lastVin = it }
         }
         if (!body.contains("xmart:app:") || !body.contains("serverSsl")) return
         runCatching {

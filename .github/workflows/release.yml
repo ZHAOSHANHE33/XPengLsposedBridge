@@ -42,6 +42,10 @@ jobs:
             -PxpKeyAlias=xpengbridge \
             -PxpKeyPassword=xpengbridge2026
 
+      - name: Verify APK actually contains HookEntry
+        # 防止漏挂 Kotlin 插件导致 classes.dex 为空、LSPosed 报 ClassNotFoundException。
+        run: python3 scripts/verify-apk.py app/build/outputs/apk/release/app-release.apk
+
       - name: Collect APK
         run: |
           mkdir -p "$RUNNER_TEMP/out"
