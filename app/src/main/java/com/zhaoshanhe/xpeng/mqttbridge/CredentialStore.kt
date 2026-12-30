@@ -1,37 +1,83 @@
 package com.zhaoshanhe.xpeng.mqttbridge
 
+import android.app.Application
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import de.robv.android.xposed.XposedBridge
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 /**
  * 凭据归集与去重发布。两条互补来源：
  *  1. OkHttp 响应体里的 `createMqttAccount/app` JSON（字段最全，含 expireTime / serverSsl）；
- *  2. Paho `MqttConnectOptions.setUserName/setPassword`（壳混淆 HTTP 栈时的兜底）。
+ *  2. Paho `MqttConnectOptions.setUserName/setPassword`（HTTP 栈被加固混淆时的兜底）。
  *
  * 纯旁路观察：绝不修改官方 App 的返回值、参数或调用顺序。
+ *
+ * 发布通道（按可靠度排序，全部尽力而为）：
+ *  1. 模块 ContentProvider：模块进程存活时写入其私有目录，小鹏友可直接 `call` 读取；
+ *  2. 显式广播给小鹏友：小鹏友进程存活时立即缓存到自己的 SharedPreferences；
+ *  3. 公共 Download 文件 `xpeng-mqtt-owner.json`：备查，且在授予所有文件访问权限时可直读。
  */
 object CredentialStore {
 
     private const val TAG = "XPengMqttBridge"
     private const val BROKER = "iot-app.xiaopeng.com:8883"
+    private const val PROVIDER_URI = "content://com.zhaoshanhe.xpeng.mqttbridge.provider"
+    private const val COMPANION_PKG = "com.logiconsole.xpcarinfo"
+    private const val ACTION_CREDENTIAL = "com.logiconsole.xpcarinfo.action.MQTT_CREDENTIAL"
+    private const val MODULE_VERSION = "1.0.5"
 
+    @Volatile
     private var appContext: Context? = null
+
+    @Volatile
     private var hostClassLoader: ClassLoader? = null
+
+    private val lock = Any()
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "xpeng-bridge").apply { isDaemon = true }
+    }
+
     private var lastPublished: String = ""
+    private var lastBodyKey: Int = 0
     private var lastVin: String = ""
     private var userName: String = ""
     private var password: String = ""
+    private var lastClientId: String = ""
+    private var lastUser: String = ""
+    private var lastPass: String = ""
+    private var lastServer: String = BROKER
+    private var lastExpire: Long = 0L
 
-    /** 仅当模块界面打开调试日志开关时才写 LSPosed 日志；默认静默。 */
-    fun debugEnabled(): Boolean = appContext?.let { BridgePrefs.isDebugLog(it) } ?: false
+    // —— 诊断状态（写进 Download/xpeng-bridge-status-<proc>.json，模块界面可读）——
+    private var okhttpState: String = "pending"
+    private var pahoState: String = "pending"
+    private var lastEvent: String = "attached"
+    private var httpMatched: Int = 0
+    private var lastHttpAt: Long = 0L
+    private var lastMatch: String = ""
+    private var publishedAt: Long = 0L
+    private var publishedUid: String = ""
+    private var lastError: String = ""
+    private var lastProc: String = "main"
+
+    /** 仅当模块界面打开调试日志开关时才写详细日志；默认只写 hook 状态变化。 */
+    fun debugEnabled(): Boolean =
+        appContext?.let { runCatching { BridgePrefs.isDebugLog(it) }.getOrDefault(false) } ?: false
 
     private fun dbg(msg: String) {
         if (debugEnabled()) XposedBridge.log("$TAG $msg")
+    }
+
+    fun bindHostClassLoader(cl: ClassLoader) {
+        hostClassLoader = cl
     }
 
     fun bindContext(context: Context, cl: ClassLoader? = null) {
@@ -39,61 +85,142 @@ object CredentialStore {
         if (cl != null) hostClassLoader = cl
     }
 
-    /** handleLoadPackage 时 Application 尚未创建，第一次拿到凭据时再补一次绑定。 */
+    /** handleLoadPackage 时 Application 尚未创建，第一次需要时再补一次绑定。 */
     private fun ensureContext(): Context? {
-        if (appContext != null) return appContext
-        val cl = hostClassLoader ?: return null
+        appContext?.let { return it }
         return runCatching {
-            val at = Class.forName("android.app.ActivityThread", false, cl)
+            val at = Class.forName("android.app.ActivityThread")
             val app = at.getDeclaredMethod("currentApplication").invoke(null) as? Context
-            if (app != null) bindContext(app, cl)
+            if (app != null) bindContext(app, app.classLoader)
             app
         }.getOrNull()
     }
 
-    /** 在 HTTP 响应里发现了 MQTT 凭据 JSON（可能包在 code/data 里）。 */
-    fun onHttpBody(body: String) {
-        if (body.length > 500_000) return
-        // 顺手记下车辆列表里的 VIN，供旁听模式跳过 myVehicles 请求。
-        if (body.contains("\"vehicles\"") && body.contains("\"vin\"")) {
-            runCatching { extractFirstVin(body) }.getOrNull()?.takeIf { it.isNotBlank() }?.let { lastVin = it }
+    fun recordHook(name: String, ok: Boolean, msg: String) {
+        val changed: Boolean
+        synchronized(lock) {
+            val old = if (name == "okhttp") okhttpState else pahoState
+            val next = if (ok) "ok" else msg
+            changed = old != next
+            if (name == "okhttp") okhttpState = next else pahoState = next
+            lastEvent = msg
         }
-        if (!body.contains("xmart:app:") || !body.contains("serverSsl")) return
-        dbg("http body matched mqtt account, len=${body.length}")
-        runCatching {
-            val obj = findMqttAccount(JSONObject(body)) ?: return
-            onJsonObject(obj)
-        }.onFailure { dbg("http parse failed: ${it.javaClass.simpleName}: ${it.message}") }
+        // hook 安装结果每个进程只打一次 LSPosed 日志，便于一眼确认挂载时机。
+        if (changed) XposedBridge.log("$TAG $msg")
+        requestStatus()
     }
 
-    /** JSONObject 构造兜底：即使 HTTP 栈被加固混淆，也能在解析处截到凭据。 */
-    fun onJsonObject(obj: JSONObject) {
-        if (obj.has("vehicles")) {
-            runCatching { extractFirstVin(obj) }.getOrNull()?.takeIf { it.isNotBlank() }?.let { lastVin = it }
+    fun recordError(msg: String) {
+        val changed: Boolean
+        synchronized(lock) {
+            changed = lastError != msg
+            lastError = msg
+            lastEvent = msg
         }
-        val account = findMqttAccount(obj) ?: return
+        if (changed) XposedBridge.log("$TAG $msg")
+        requestStatus()
+    }
+
+    private fun requestStatus() {
+        runCatching { worker.execute { writeStatus() } }
+    }
+
+    /** 在 HTTP 响应里发现了疑似 MQTT 凭据或车辆列表；解析与发布放后台线程，不拖慢官方 App。 */
+    fun onHttpBody(body: String) {
+        if (body.length < 16 || body.length > 2_000_000) return
+        val hasAccount = body.contains("xmart:app:") || (body.contains("clientId") && body.contains("password"))
+        val hasVehicle = body.contains("\"vehicles\"") && body.contains("\"vin\"")
+        if (!hasAccount && !hasVehicle) return
+        val key = body.length * 31 + body.hashCode()
+        synchronized(lock) {
+            if (key == lastBodyKey) return
+            lastBodyKey = key
+        }
+        runCatching { worker.execute { processBody(body) } }
+    }
+
+    private fun processBody(body: String) {
+        synchronized(lock) {
+            httpMatched += 1
+            lastHttpAt = System.currentTimeMillis()
+        }
+        val expectAccount = body.contains("clientId") && body.contains("password")
+        val expectVin = body.contains("\"vehicles\"") && body.contains("\"vin\"")
+        val root = runCatching { JSONObject(body) }.getOrNull()
+        if (root == null) {
+            if (body.contains("xmart:app:")) dbg("http body with xmart:app is not plain JSON, len=${body.length}")
+            writeStatus()
+            return
+        }
+        if (expectVin) {
+            val vin = runCatching { extractFirstVin(root) }.getOrNull().orEmpty()
+            if (vin.isNotBlank() && vin != lastVin) {
+                lastVin = vin
+                // 之前只从 Paho 拿到过账号、还没带 vin：补发一次带 vin 的凭据，供小鹏友直接选车。
+                if (lastClientId.isNotBlank() && lastPass.isNotBlank()) {
+                    publish(lastClientId, lastUser, lastPass, lastServer, lastExpire)
+                }
+            }
+        }
+        if (!expectAccount) {
+            writeStatus()
+            return
+        }
+        val account = findMqttAccount(root)
+        if (account == null) {
+            synchronized(lock) { lastMatch = "json-no-account" }
+            writeStatus()
+            return
+        }
         val clientId = account.optString("clientId")
         val user = account.optString("username").ifBlank { clientId }
         val pass = account.optString("password")
-        if (!clientId.startsWith("xmart:app:") || pass.isBlank()) return
-        userName = user
-        password = pass
+        if (!clientId.startsWith("xmart:app:") || pass.isBlank()) {
+            synchronized(lock) { lastMatch = "json-rejected" }
+            dbg("account json rejected: prefix=${clientId.startsWith("xmart:app:")} passLen=${pass.length}")
+            writeStatus()
+            return
+        }
+        synchronized(lock) {
+            userName = user
+            password = pass
+            lastMatch = "http"
+        }
         val server = account.optString("serverSsl").ifBlank { BROKER }
         val expire = account.optLong("expireTime", 0L)
         publish(clientId, user, pass, server, expire)
+        writeStatus()
     }
 
     /** Paho 连接参数兜底：clientId 即 username，格式为 xmart:app:<uid>:<deviceId>。 */
     fun onPahoUser(user: String) {
         if (!user.startsWith("xmart:app:")) return
-        userName = user
-        if (password.isNotBlank()) publish(user, user, password, BROKER, 0L)
+        runCatching {
+            worker.execute {
+                var pass = ""
+                synchronized(lock) {
+                    userName = user
+                    lastMatch = "paho"
+                    pass = password
+                }
+                if (pass.isNotBlank()) publish(user, user, pass, BROKER, 0L)
+            }
+        }
     }
 
     fun onPahoPassword(pass: String) {
         if (pass.isBlank()) return
-        password = pass
-        if (userName.startsWith("xmart:app:")) publish(userName, userName, pass, BROKER, 0L)
+        runCatching {
+            worker.execute {
+                var user = ""
+                synchronized(lock) {
+                    password = pass
+                    lastMatch = "paho"
+                    user = userName
+                }
+                if (user.startsWith("xmart:app:")) publish(user, user, pass, BROKER, 0L)
+            }
+        }
     }
 
     private fun publish(
@@ -113,30 +240,65 @@ object CredentialStore {
         }.toString()
         if (json == lastPublished) return
         lastPublished = json
-        val ctx = ensureContext() ?: run {
-            dbg("publish skipped: no host context")
+        lastClientId = clientId
+        lastUser = user
+        lastPass = pass
+        lastServer = server
+        lastExpire = expire
+        val ctx = ensureContext()
+        if (ctx == null) {
+            synchronized(lock) {
+                lastError = "publish skipped: no host context"
+                lastEvent = lastError
+            }
+            writeStatus()
             return
         }
-        // 直接写公共 Download（MediaStore），不依赖跨 App 启动本模块 Provider：
-        // ColorOS 的 OplusAppStartupManager 会拦截第三方经 ContentProvider 拉起模块进程。
+        val uid = clientId.split(":").getOrElse(2) { "" }
+        synchronized(lock) {
+            publishedAt = System.currentTimeMillis()
+            publishedUid = uid
+            lastEvent = "credential published uid=$uid via=${lastMatch.ifBlank { "?" }}"
+        }
+        // 1) 模块 ContentProvider：模块进程存活时写入其私有目录，最干净
         runCatching {
-            writeDownload(ctx, json)
-            dbg("credential published to Download/mqtt-owner.json")
-        }.onFailure { dbg("publish failed: ${it.javaClass.simpleName}: ${it.message}") }
+            val extras = Bundle().apply { putString("json", json) }
+            ctx.contentResolver.call(Uri.parse(PROVIDER_URI), "publish", null, extras)
+        }.onFailure {
+            synchronized(lock) { lastError = "provider publish: ${it.javaClass.simpleName}: ${it.message}" }
+        }
+        // 2) 显式广播给小鹏友：运行中的小鹏友立即缓存，绕开 ColorOS 关联启动拦截
+        runCatching {
+            val intent = Intent(ACTION_CREDENTIAL).setPackage(COMPANION_PKG).putExtra("json", json)
+            ctx.sendBroadcast(intent)
+        }.onFailure {
+            synchronized(lock) { lastError = "broadcast: ${it.javaClass.simpleName}: ${it.message}" }
+        }
+        // 3) 公共 Download：备查；有所有文件访问权限时可直读兜底
+        runCatching { writeDownload(ctx, "xpeng-mqtt-owner.json", json) }
+            .onFailure {
+                synchronized(lock) { lastError = "download write: ${it.javaClass.simpleName}: ${it.message}" }
+            }
+        dbg("credential published uid=$uid len=${json.length}")
+        writeStatus()
     }
 
     private fun findMqttAccount(obj: JSONObject): JSONObject? {
-        if (obj.has("clientId") && obj.has("password") && obj.has("serverSsl")) return obj
+        if (obj.has("clientId") && obj.has("password")) return obj
         val keys = obj.keys()
         while (keys.hasNext()) {
-            val child = obj.optJSONObject(keys.next()) ?: continue
-            val hit = findMqttAccount(child)
-            if (hit != null) return hit
+            when (val child = obj.opt(keys.next())) {
+                is JSONObject -> findMqttAccount(child)?.let { return it }
+                is JSONArray -> {
+                    for (i in 0 until child.length()) {
+                        val item = child.optJSONObject(i) ?: continue
+                        findMqttAccount(item)?.let { return it }
+                    }
+                }
+            }
         }
         return null
     }
-
-    private fun extractFirstVin(body: String): String = extractFirstVin(JSONObject(body))
 
     private fun extractFirstVin(root: JSONObject): String {
         val vehicles = root.optJSONArray("vehicles")
@@ -149,29 +311,61 @@ object CredentialStore {
         return ""
     }
 
-    private fun writeDownload(ctx: Context, json: String) {
+    private fun currentProcessSuffix(): String = runCatching {
+        val name = Application.getProcessName()
+        val pkg = appContext?.packageName ?: "com.xiaopeng.mycarinfo"
+        if (name.isNullOrBlank() || name == pkg) "main" else name.substringAfterLast(':')
+    }.getOrDefault("main")
+
+    private fun writeStatus() {
+        val ctx = appContext ?: return
+        val proc = currentProcessSuffix()
+        lastProc = proc
+        val payload = synchronized(lock) {
+            JSONObject().apply {
+                put("module", MODULE_VERSION)
+                put("proc", proc)
+                put("updatedAt", System.currentTimeMillis())
+                put("okhttp", okhttpState)
+                put("paho", pahoState)
+                put("lastEvent", lastEvent)
+                put("httpMatched", httpMatched)
+                put("lastHttpAt", lastHttpAt)
+                put("lastMatch", lastMatch)
+                put("publishedAt", publishedAt)
+                put("publishedUid", publishedUid)
+                put("lastError", lastError)
+            }
+        }.toString()
+        val safeProc = proc.lowercase().replace(Regex("[^a-z0-9_]"), "_").ifBlank { "main" }
+        runCatching { writeDownload(ctx, "xpeng-bridge-status-$safeProc.json", payload) }
+    }
+
+    private fun writeDownload(ctx: Context, name: String, content: String) {
         val resolver = ctx.contentResolver
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        // 先查同名条目复用，避免凭据刷新时在 Download 里堆积一堆 (1)(2)(3)。
-        val existing = resolver.query(
-            collection,
-            arrayOf(MediaStore.Downloads._ID),
-            "${MediaStore.Downloads.DISPLAY_NAME}=?",
-            arrayOf("mqtt-owner.json"),
-            null,
-        )?.use { c ->
-            if (c.moveToFirst()) Uri.withAppendedPath(collection, c.getLong(0).toString()) else null
-        }
+        // 先查同名条目复用，避免每次刷新在 Download 里堆积一堆 (1)(2)(3)。
+        val existing = runCatching {
+            resolver.query(
+                collection,
+                arrayOf(MediaStore.Downloads._ID),
+                "${MediaStore.Downloads.DISPLAY_NAME}=?",
+                arrayOf(name),
+                null,
+            )?.use { c ->
+                if (c.moveToFirst()) Uri.withAppendedPath(collection, c.getLong(0).toString()) else null
+            }
+        }.getOrNull()
         val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, "mqtt-owner.json")
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
             put(MediaStore.Downloads.MIME_TYPE, "application/json")
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
         val uri = existing ?: resolver.insert(collection, values) ?: return
-        resolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-        values.clear()
-        values.put(MediaStore.Downloads.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
+        val out = resolver.openOutputStream(uri) ?: return
+        out.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+        val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+        resolver.update(uri, done, null, null)
     }
 }
